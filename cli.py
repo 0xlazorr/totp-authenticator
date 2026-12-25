@@ -3,21 +3,41 @@
 import argparse
 import getpass
 import sys
+from typing import Callable
 
-from otp import decode_base32, detect_clock_drift, parse_otpauth_uri, totp, verify
-from storage import StorageError, load_store, save_store
+from otp import (
+    VerificationStatus,
+    decode_base32,
+    parse_otpauth_uri,
+    totp,
+    validate_totp_params,
+    verify_detailed,
+)
+from storage import StorageError, load_store_with_params, save_store
 
 DEFAULT_STORE = "totp_secrets.enc"
 
 
-def main(argv: list[str] | None = None) -> int:
+def _read_uri_value(uri_arg: str, prompt_fn: Callable[[str], str]) -> str:
+    """Resolve an otpauth URI, supporting '-' to read privately from stdin or getpass."""
+    if uri_arg != "-":
+        return uri_arg
+    if sys.stdin.isatty():
+        return prompt_fn("otpauth URI: ").strip()
+    return sys.stdin.readline().strip()
+
+
+def main(
+    argv: list[str] | None = None,
+    prompt_fn: Callable[[str], str] | None = None,
+) -> int:
     parser = argparse.ArgumentParser(description="TOTP Authenticator")
     parser.add_argument("--store", default=DEFAULT_STORE, help="Encrypted secret store path")
     sub = parser.add_subparsers(dest="cmd", required=True)
 
     p_add = sub.add_parser("add", help="Add a TOTP account to encrypted storage")
     p_add.add_argument("name", help="Local account alias")
-    p_add.add_argument("--uri", default=None, help="Optional otpauth:// URI")
+    p_add.add_argument("--uri", default=None, help="Optional otpauth:// URI (or '-' for stdin/prompt)")
     p_add.add_argument("--digits", type=int, default=6)
     p_add.add_argument("--period", type=int, default=30)
     p_add.add_argument("--algorithm", default="SHA1")
@@ -30,42 +50,67 @@ def main(argv: list[str] | None = None) -> int:
     p_ver.add_argument("code", help="Code to verify")
 
     p_imp = sub.add_parser("import", help="Import an otpauth:// URI into encrypted storage")
-    p_imp.add_argument("uri")
+    p_imp.add_argument("uri", help="otpauth:// URI (or '-' for stdin/prompt)")
     p_imp.add_argument("--name", default=None, help="Optional alias override")
 
     sub.add_parser("list", help="List stored TOTP accounts")
 
     args = parser.parse_args(argv)
-    master = getpass.getpass("Store master password: ")
+    ask = prompt_fn if prompt_fn is not None else getpass.getpass
 
     try:
-        accounts = load_store(args.store, master)
+        if args.cmd == "add":
+            if not args.name.strip():
+                raise ValueError("Account alias must not be empty")
+            if args.uri is None:
+                validate_totp_params(args.digits, args.period, args.algorithm)
+
+        allow_missing = args.cmd in ("add", "import")
+        master = ask("Store master password: ")
+        accounts, kdf_params = load_store_with_params(
+            args.store, master, allow_missing=allow_missing
+        )
 
         if args.cmd == "add":
-            if args.uri:
-                info = parse_otpauth_uri(args.uri)
+            if args.uri is not None:
+                uri_text = _read_uri_value(args.uri, ask)
+                info = parse_otpauth_uri(uri_text)
             else:
-                raw_sec = getpass.getpass("Base32 secret: ")
+                algo = validate_totp_params(args.digits, args.period, args.algorithm)
+                raw_sec = ask("Base32 secret: ")
                 decode_base32(raw_sec)
                 info = {
                     "issuer": "",
-                    "account": args.name,
-                    "secret": raw_sec,
-                    "algorithm": args.algorithm.upper(),
+                    "account": args.name.strip(),
+                    "secret": raw_sec.strip(),
+                    "algorithm": algo,
                     "digits": args.digits,
                     "period": args.period,
                 }
             info["last_counter"] = None
-            accounts[args.name] = info
-            save_store(args.store, master, accounts)
-            print(f"Saved account '{args.name}'.")
+            alias = args.name.strip()
+            accounts[alias] = info
+            save_store(args.store, master, accounts, params=kdf_params)
+            print(f"Saved account '{alias}'.")
 
         elif args.cmd == "import":
-            info = parse_otpauth_uri(args.uri)
-            alias = args.name or (f"{info['issuer']}:{info['account']}" if info["issuer"] else info["account"])
+            uri_text = _read_uri_value(args.uri, ask)
+            info = parse_otpauth_uri(uri_text)
+            if args.name is not None:
+                alias = args.name.strip()
+            else:
+                alias = (
+                    f"{info['issuer']}:{info['account']}"
+                    if info["issuer"] and info["account"]
+                    else (info["issuer"] or info["account"])
+                ).strip()
+            if not alias:
+                raise ValueError(
+                    "Account alias must not be empty; specify --name or include a label in URI"
+                )
             info["last_counter"] = None
             accounts[alias] = info
-            save_store(args.store, master, accounts)
+            save_store(args.store, master, accounts, params=kdf_params)
             sec = decode_base32(info["secret"])
             code = totp(sec, period=info["period"], digits=info["digits"], algorithm=info["algorithm"])
             print(f"Imported '{alias}': {code}")
@@ -88,7 +133,7 @@ def main(argv: list[str] | None = None) -> int:
                 print(f"Account '{args.name}' not found.", file=sys.stderr)
                 return 1
             sec = decode_base32(rec["secret"])
-            ok, counter = verify(
+            result = verify_detailed(
                 sec,
                 args.code,
                 period=rec["period"],
@@ -96,24 +141,22 @@ def main(argv: list[str] | None = None) -> int:
                 algorithm=rec["algorithm"],
                 last_counter=rec.get("last_counter"),
             )
-            if ok:
-                rec["last_counter"] = counter
-                save_store(args.store, master, accounts)
-                print(f"VALID (counter={counter})")
+            if result.status is VerificationStatus.VALID:
+                rec["last_counter"] = result.counter
+                save_store(args.store, master, accounts, params=kdf_params)
+                print(f"VALID (counter={result.counter})")
                 return 0
-            drift = detect_clock_drift(
-                sec,
-                args.code,
-                period=rec["period"],
-                digits=rec["digits"],
-                algorithm=rec["algorithm"],
-            )
-            if drift is not None:
-                print(f"INVALID (detected clock offset of ~{drift:+d}s)", file=sys.stderr)
+            if result.status is VerificationStatus.REPLAYED:
+                print("INVALID (replay rejected: code already used)", file=sys.stderr)
+            elif result.status is VerificationStatus.CLOCK_DRIFT:
+                print(
+                    f"INVALID (detected clock offset of ~{result.drift_seconds:+d}s)",
+                    file=sys.stderr,
+                )
             else:
                 print("INVALID", file=sys.stderr)
             return 1
-    except (StorageError, ValueError) as exc:
+    except (StorageError, FileNotFoundError, ValueError) as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 1
 

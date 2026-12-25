@@ -2,6 +2,8 @@
 
 import base64
 import binascii
+from dataclasses import dataclass
+from enum import Enum
 import hashlib
 import hmac
 import struct
@@ -13,6 +15,22 @@ ALGORITHMS = {
     "SHA256": hashlib.sha256,
     "SHA512": hashlib.sha512,
 }
+
+
+class VerificationStatus(Enum):
+    """Explicit outcome of TOTP verification."""
+
+    VALID = "valid"
+    REPLAYED = "replayed"
+    CLOCK_DRIFT = "clock_drift"
+    INVALID = "invalid"
+
+
+@dataclass(frozen=True)
+class VerificationResult:
+    status: VerificationStatus
+    counter: int | None = None
+    drift_seconds: int | None = None
 
 
 def decode_base32(secret: str) -> bytes:
@@ -36,6 +54,18 @@ def decode_base32(secret: str) -> bytes:
         return base64.b32decode(padded, casefold=False)
     except binascii.Error as exc:
         raise ValueError(f"Invalid Base32 secret: {exc}") from exc
+
+
+def validate_totp_params(digits: int, period: int, algorithm: str) -> str:
+    """Validate TOTP parameters and return the normalized uppercase algorithm name."""
+    if not isinstance(digits, int) or isinstance(digits, bool) or not (6 <= digits <= 10):
+        raise ValueError("Digits must be between 6 and 10")
+    if not isinstance(period, int) or isinstance(period, bool) or period <= 0:
+        raise ValueError("Period must be positive")
+    algo = algorithm.upper()
+    if algo not in ALGORITHMS:
+        raise ValueError(f"Unsupported algorithm: {algorithm}")
+    return algo
 
 
 def hotp(secret: bytes, counter: int, digits: int = 6, algorithm: str = "SHA1") -> str:
@@ -92,6 +122,8 @@ def verify(
     if period <= 0 or window < 0:
         raise ValueError("Invalid period or window")
     ts = time.time() if timestamp is None else timestamp
+    if ts < 0:
+        raise ValueError("Timestamp must be non-negative")
     current_counter = int(ts // period)
     candidate_code = code.strip()
 
@@ -120,12 +152,22 @@ def detect_clock_drift(
     digits: int = 6,
     algorithm: str = "SHA1",
     max_steps: int = 10,
+    window: int = 1,
 ) -> int | None:
-    """Diagnostic helper: return estimated clock offset in seconds if code matches a nearby step."""
+    """Diagnostic helper: return estimated clock offset in seconds outside +/- window steps."""
+    if period <= 0:
+        raise ValueError("Period must be positive")
+    if window < 0:
+        raise ValueError("Window must be non-negative")
+    if max_steps < 1:
+        raise ValueError("max_steps must be at least 1")
     ts = time.time() if timestamp is None else timestamp
+    if ts < 0:
+        raise ValueError("Timestamp must be non-negative")
+
     current_counter = int(ts // period)
     candidate_code = code.strip()
-    for step in range(1, max_steps + 1):
+    for step in range(window + 1, max_steps + 1):
         for sign in (-1, 1):
             delta = sign * step
             c = current_counter + delta
@@ -136,9 +178,69 @@ def detect_clock_drift(
     return None
 
 
+def verify_detailed(
+    secret: bytes,
+    code: str,
+    timestamp: float | None = None,
+    period: int = 30,
+    digits: int = 6,
+    algorithm: str = "SHA1",
+    window: int = 1,
+    last_counter: int | None = None,
+    max_drift_steps: int = 10,
+) -> VerificationResult:
+    """Verify a TOTP code and classify rejections accurately as replay, clock drift, or invalid."""
+    if period <= 0 or window < 0:
+        raise ValueError("Invalid period or window")
+    if max_drift_steps < 1:
+        raise ValueError("max_drift_steps must be at least 1")
+    ts = time.time() if timestamp is None else timestamp
+    if ts < 0:
+        raise ValueError("Timestamp must be non-negative")
+
+    current_counter = int(ts // period)
+    candidate_code = code.strip()
+
+    matched_counter: int | None = None
+    best_distance = window + 1
+    replayed_match = False
+
+    for delta in range(-window, window + 1):
+        candidate_counter = current_counter + delta
+        if candidate_counter < 0:
+            continue
+        expected = hotp(secret, candidate_counter, digits=digits, algorithm=algorithm)
+        is_match = hmac.compare_digest(candidate_code, expected)
+        if is_match:
+            if last_counter is not None and candidate_counter <= last_counter:
+                replayed_match = True
+            elif abs(delta) < best_distance:
+                matched_counter = candidate_counter
+                best_distance = abs(delta)
+
+    if matched_counter is not None:
+        return VerificationResult(VerificationStatus.VALID, counter=matched_counter)
+    if replayed_match:
+        return VerificationResult(VerificationStatus.REPLAYED)
+
+    drift = detect_clock_drift(
+        secret,
+        candidate_code,
+        timestamp=ts,
+        period=period,
+        digits=digits,
+        algorithm=algorithm,
+        max_steps=max_drift_steps,
+        window=window,
+    )
+    if drift is not None:
+        return VerificationResult(VerificationStatus.CLOCK_DRIFT, drift_seconds=drift)
+    return VerificationResult(VerificationStatus.INVALID)
+
+
 def parse_otpauth_uri(uri: str) -> dict:
     """Parse and validate an otpauth://totp/... URI into its components."""
-    parsed = urlparse(uri)
+    parsed = urlparse(uri.strip())
     if parsed.scheme != "otpauth" or parsed.netloc.lower() != "totp":
         raise ValueError("Only otpauth://totp/ URIs are supported")
 
@@ -158,8 +260,12 @@ def parse_otpauth_uri(uri: str) -> dict:
     if algorithm not in ALGORITHMS:
         raise ValueError(f"Unsupported algorithm in URI: {algorithm}")
 
-    digits = int(qs.get("digits", ["6"])[0])
-    period = int(qs.get("period", ["30"])[0])
+    try:
+        digits = int(qs.get("digits", ["6"])[0])
+        period = int(qs.get("period", ["30"])[0])
+    except ValueError as exc:
+        raise ValueError("Invalid integer for digits or period in otpauth URI") from exc
+
     if not (6 <= digits <= 10) or period <= 0:
         raise ValueError("Invalid digits or period in otpauth URI")
 
